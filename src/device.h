@@ -20,7 +20,9 @@ struct devinfo {
     char        syspath[PATH_MAX]; /* /sys/devices/... (block devices only) */
     char        name[NAME_MAX + 1];/* kernel name (sdb, nvme0n1) or file name */
     int         is_blockdev;
-    dev_t       rdev;
+    dev_t       rdev;              /* block devices: device number */
+    dev_t       st_dev;            /* regular files: identity (filesystem + inode) */
+    ino_t       st_ino;
     uint64_t    size;              /* bytes */
     uint32_t    sector_size;       /* logical sector size in bytes */
     int         rotational;        /* 1 = spinning disk, 0 = flash, -1 = unknown */
@@ -42,5 +44,13 @@ void        device_print(const struct devinfo *d);
  */
 int         device_check_unused(const struct devinfo *d, char *reason, size_t len);
 const char *bus_name(enum bus b);
+
+/*
+ * Confirm that fd (opened after the user confirmed) is still the very disk or
+ * file that was probed and checked: same inode / device number, and for disks
+ * the same sysfs path, model, serial and size, and still not in use.
+ * Returns 0 if it matches, otherwise -1 with the reason in why.
+ */
+int         device_verify_fd(int fd, const struct devinfo *expected, char *why, size_t len);
 
 #endif

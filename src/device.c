@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -118,35 +120,14 @@ static enum bus detect_bus(const struct devinfo *d)
     return BUS_OTHER;
 }
 
-int device_probe(const char *arg, struct devinfo *d)
+/* Fill d (except path) from sysfs for the block device rdev. */
+static int probe_blockdev(dev_t rdev, struct devinfo *d)
 {
-    struct stat st;
     char link[64], buf[256];
 
-    memset(d, 0, sizeof *d);
-    d->rotational = -1;
-
-    if (!realpath(arg, d->path) || stat(d->path, &st) != 0) {
-        fprintf(stderr, "safedel: %s: %s\n", arg, strerror(errno));
-        return -1;
-    }
-
-    if (S_ISREG(st.st_mode)) {
-        const char *base = strrchr(d->path, '/');
-        snprintf(d->name, sizeof d->name, "%s", base ? base + 1 : d->path);
-        d->size = (uint64_t)st.st_size;
-        d->sector_size = 512;
-        d->bus = BUS_FILE;
-        return 0;
-    }
-    if (!S_ISBLK(st.st_mode)) {
-        fprintf(stderr, "safedel: %s is neither a block device nor a regular file\n", d->path);
-        return -1;
-    }
-
     d->is_blockdev = 1;
-    d->rdev = st.st_rdev;
-    snprintf(link, sizeof link, "/sys/dev/block/%u:%u", major(d->rdev), minor(d->rdev));
+    d->rdev = rdev;
+    snprintf(link, sizeof link, "/sys/dev/block/%u:%u", major(rdev), minor(rdev));
     if (!realpath(link, d->syspath)) {
         fprintf(stderr, "safedel: cannot find %s in sysfs: %s\n", d->path, strerror(errno));
         return -1;
@@ -190,6 +171,35 @@ int device_probe(const char *arg, struct devinfo *d)
         return -1;
     }
     return 0;
+}
+
+int device_probe(const char *arg, struct devinfo *d)
+{
+    struct stat st;
+
+    memset(d, 0, sizeof *d);
+    d->rotational = -1;
+
+    if (!realpath(arg, d->path) || stat(d->path, &st) != 0) {
+        fprintf(stderr, "safedel: %s: %s\n", arg, strerror(errno));
+        return -1;
+    }
+
+    if (S_ISREG(st.st_mode)) {
+        const char *base = strrchr(d->path, '/');
+        snprintf(d->name, sizeof d->name, "%s", base ? base + 1 : d->path);
+        d->st_dev = st.st_dev;
+        d->st_ino = st.st_ino;
+        d->size = (uint64_t)st.st_size;
+        d->sector_size = 512;
+        d->bus = BUS_FILE;
+        return 0;
+    }
+    if (!S_ISBLK(st.st_mode)) {
+        fprintf(stderr, "safedel: %s is neither a block device nor a regular file\n", d->path);
+        return -1;
+    }
+    return probe_blockdev(st.st_rdev, d);
 }
 
 void device_print(const struct devinfo *d)
@@ -361,4 +371,56 @@ int device_check_unused(const struct devinfo *d, char *reason, size_t len)
     check_mounts(&c, d);
     check_swaps(&c, d);
     return c.problems ? -1 : 0;
+}
+
+int device_verify_fd(int fd, const struct devinfo *exp, char *why, size_t len)
+{
+    struct stat st;
+    struct devinfo now;
+    char reason[256];
+    uint64_t size;
+
+    if (fstat(fd, &st) != 0) {
+        snprintf(why, len, "cannot stat the opened target: %s", strerror(errno));
+        return -1;
+    }
+
+    if (!exp->is_blockdev) {
+        if (!S_ISREG(st.st_mode) || st.st_dev != exp->st_dev || st.st_ino != exp->st_ino) {
+            snprintf(why, len, "%s was replaced by a different file after it was checked", exp->path);
+            return -1;
+        }
+        return 0;
+    }
+
+    if (!S_ISBLK(st.st_mode) || st.st_rdev != exp->rdev) {
+        snprintf(why, len, "%s now refers to a different device", exp->path);
+        return -1;
+    }
+
+    /*
+     * The device number alone is not enough: if the disk was unplugged during the
+     * confirmation prompt, a different disk can be given the same name and number.
+     */
+    memset(&now, 0, sizeof now);
+    now.rotational = -1;
+    snprintf(now.path, sizeof now.path, "%s", exp->path);
+    if (probe_blockdev(exp->rdev, &now) != 0) {
+        snprintf(why, len, "%s disappeared or changed after it was checked", exp->path);
+        return -1;
+    }
+    if (ioctl(fd, BLKGETSIZE64, &size) != 0 || size != exp->size || now.size != exp->size ||
+        strcmp(now.syspath, exp->syspath) != 0 || strcmp(now.model, exp->model) != 0 ||
+        strcmp(now.serial, exp->serial) != 0) {
+        snprintf(why, len, "a different disk is now at %s (model, serial, size or port changed)",
+                 exp->path);
+        return -1;
+    }
+
+    /* the disk may have been mounted or activated while we waited for confirmation */
+    if (device_check_unused(&now, reason, sizeof reason) != 0) {
+        snprintf(why, len, "%s", reason);
+        return -1;
+    }
+    return 0;
 }

@@ -208,21 +208,32 @@ int safedel_run(const char *path, const struct options *o)
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
 
-    /* O_EXCL on a block device fails with EBUSY if anything (fs, dm, md) holds it. */
-    int flags = O_RDWR | O_CLOEXEC | (dev.is_blockdev ? O_EXCL | O_DIRECT : 0);
+    /*
+     * O_EXCL on a block device fails with EBUSY if anything (fs, dm, md) holds it.
+     * dev.path was fully resolved by realpath(), so O_NOFOLLOW only rejects a
+     * symlink that was planted there while we waited for confirmation.
+     */
+    int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | (dev.is_blockdev ? O_EXCL | O_DIRECT : 0);
     int fd = open(dev.path, flags);
     if (fd < 0 && errno == EINVAL && (flags & O_DIRECT))
         fd = open(dev.path, flags & ~O_DIRECT);
     if (fd < 0) {
         fprintf(stderr, "safedel: cannot open %s: %s%s\n", dev.path, strerror(errno),
-                errno == EBUSY ? " (mounted or held by another driver)" : "");
+                errno == EBUSY ? " (mounted or held by another driver)"
+                : errno == ELOOP ? " (it was replaced by a symlink after it was checked)" : "");
+        return 1;
+    }
+
+    /* Everything below writes through fd, so prove fd is what the user confirmed. */
+    char why[512];
+    if (device_verify_fd(fd, &dev, why, sizeof why) != 0) {
+        close(fd);
+        fprintf(stderr, "safedel: refusing to write: %s.\n"
+                        "         Nothing was written. Run safedel again to re-check the target.\n", why);
         return 1;
     }
     if (dev.is_blockdev) {
-        uint64_t sz;
         int ss;
-        if (ioctl(fd, BLKGETSIZE64, &sz) == 0)
-            dev.size = sz;
         if (ioctl(fd, BLKSSZGET, &ss) == 0 && ss > 0)
             dev.sector_size = (uint32_t)ss;
     }

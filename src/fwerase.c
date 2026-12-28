@@ -1,6 +1,5 @@
 #include "fwerase.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <linux/nvme_ioctl.h>
@@ -21,6 +20,11 @@
 #define NVME_ADMIN_SANITIZE     0x84
 #define NVME_LOG_SANITIZE       0x81
 #define NVME_NSID_ALL           0xFFFFFFFFu
+
+#define NVME_CNS_NS             0x00
+#define NVME_CNS_CTRL           0x01
+#define NVME_CNS_NS_ACTIVE      0x02
+#define NVME_CNS_NS_ALLOCATED   0x10
 
 #define SANACT_BLOCK_ERASE  2
 #define SANACT_OVERWRITE    3
@@ -48,50 +52,94 @@ static int nvme_admin(int fd, uint8_t opcode, uint32_t nsid, uint32_t cdw10,
     return r;
 }
 
-/* Count namespaces on the same controller (nvme0n1, nvme0n2, ...). */
-static int nvme_namespace_count(const char *name)
+/* Return the number of NSIDs in an Identify namespace list (CNS 0x02 / 0x10), -1 on error. */
+static int nvme_ns_list(int fd, uint32_t cns, uint8_t *buf, uint32_t *first)
 {
-    const char *n = strchr(name + 4, 'n');
-    size_t plen;
-    DIR *dh;
-    struct dirent *e;
-    int count = 0;
+    int n = 0;
 
-    if (!n)
+    if (nvme_admin(fd, NVME_ADMIN_IDENTIFY, 0, cns, buf, 4096, 0) != 0)
         return -1;
-    plen = (size_t)(n - name) + 1; /* "nvme0n" */
-    dh = opendir("/sys/class/block");
-    if (!dh)
-        return -1;
-    while ((e = readdir(dh))) {
-        if (strncmp(e->d_name, name, plen) != 0 || e->d_name[plen] == '\0')
-            continue;
-        if (strspn(e->d_name + plen, "0123456789") == strlen(e->d_name + plen))
-            count++;
+    for (int i = 0; i < 1024; i++) {
+        uint32_t id = get_le32(buf + 4 * i);
+        if (id == 0)
+            break;
+        if (n++ == 0)
+            *first = id;
     }
-    closedir(dh);
-    return count;
+    return n;
 }
 
-static int nvme_probe(int fd, const struct devinfo *d, struct fw_plan *p)
+/*
+ * Sanitize always erases every namespace in the NVM subsystem, and Format NVM may
+ * apply to all namespaces too (FNA bits 0/1). The kernel's view in sysfs misses
+ * namespaces it does not expose and ones attached to other controllers or hosts,
+ * so ask the drive itself and only continue when the namespace we were asked to
+ * erase is the only one that exists. Fails closed: any query error refuses.
+ */
+static int nvme_single_namespace(int fd, const uint8_t *id, uint32_t nsid, uint8_t *buf,
+                                 char *why, size_t len)
+{
+    uint8_t cmic = id[76];
+    uint16_t oacs = get_le16(id + 256);
+    uint32_t first = 0;
+    int n;
+
+    if (cmic & 0x07) {
+        snprintf(why, len, "the drive has multiple ports or controllers (CMIC 0x%02x); a firmware "
+                 "erase could destroy namespaces used by another controller or host", cmic);
+        return -1;
+    }
+
+    n = nvme_ns_list(fd, NVME_CNS_NS_ACTIVE, buf, &first);
+    if (n < 0) {
+        snprintf(why, len, "cannot list the drive's active namespaces");
+        return -1;
+    }
+    if (n != 1) {
+        snprintf(why, len, "the drive has %d active namespaces; a firmware erase would wipe all of them", n);
+        return -1;
+    }
+    if (first != nsid) {
+        snprintf(why, len, "the drive reports namespace %u as active, not this one (%u)", first, nsid);
+        return -1;
+    }
+
+    /* namespaces that exist but are not attached only show up with namespace management */
+    if (oacs & 0x0008) {
+        n = nvme_ns_list(fd, NVME_CNS_NS_ALLOCATED, buf, &first);
+        if (n < 0) {
+            snprintf(why, len, "cannot list the drive's allocated namespaces");
+            return -1;
+        }
+        if (n != 1 || first != nsid) {
+            snprintf(why, len, "the drive has %d namespaces, some not attached to this system; "
+                     "a firmware erase would wipe all of them", n);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int nvme_probe(int fd, struct fw_plan *p)
 {
     uint8_t *id = NULL, *ns = NULL;
     int rc = -1;
-    int nns = nvme_namespace_count(d->name);
+    int nsid = ioctl(fd, NVME_IOCTL_ID);
 
-    if (nns != 1) {
-        snprintf(p->why_not, sizeof p->why_not,
-                 "controller has %d namespaces; a firmware erase would wipe all of them", nns);
+    if (nsid <= 0) {
+        snprintf(p->why_not, sizeof p->why_not, "cannot determine the namespace id");
         return -1;
     }
     if (posix_memalign((void **)&id, 4096, 4096) != 0 || posix_memalign((void **)&ns, 4096, 4096) != 0) {
         snprintf(p->why_not, sizeof p->why_not, "out of memory");
         goto out;
     }
-    if (nvme_admin(fd, NVME_ADMIN_IDENTIFY, 0, 1 /* CNS: controller */, id, 4096, 0) != 0) {
+    if (nvme_admin(fd, NVME_ADMIN_IDENTIFY, 0, NVME_CNS_CTRL, id, 4096, 0) != 0) {
         snprintf(p->why_not, sizeof p->why_not, "NVMe Identify failed: %s", strerror(errno));
         goto out;
     }
+    if (nvme_single_namespace(fd, id, (uint32_t)nsid, ns, p->why_not, sizeof p->why_not) != 0)
+        goto out;
 
     uint16_t oacs = get_le16(id + 256);
     uint32_t sanicap = get_le32(id + 328);
@@ -110,14 +158,13 @@ static int nvme_probe(int fd, const struct devinfo *d, struct fw_plan *p)
         goto out;
     }
 
-    /* Fall back to Format NVM with Secure Erase Settings = user data erase. */
+    /*
+     * Fall back to Format NVM with Secure Erase Settings = user data erase.
+     * Whether it applies to one or all namespaces (FNA) no longer matters:
+     * nvme_single_namespace() established that this is the only one.
+     */
     if (oacs & 0x2) {
-        int nsid = ioctl(fd, NVME_IOCTL_ID);
-        if (nsid <= 0) {
-            snprintf(p->why_not, sizeof p->why_not, "cannot determine namespace id");
-            goto out;
-        }
-        if (nvme_admin(fd, NVME_ADMIN_IDENTIFY, (uint32_t)nsid, 0 /* CNS: namespace */, ns, 4096, 0) != 0) {
+        if (nvme_admin(fd, NVME_ADMIN_IDENTIFY, (uint32_t)nsid, NVME_CNS_NS, ns, 4096, 0) != 0) {
             snprintf(p->why_not, sizeof p->why_not, "NVMe Identify Namespace failed");
             goto out;
         }
@@ -376,7 +423,7 @@ int fwerase_probe(int fd, const struct devinfo *d, struct fw_plan *p)
     memset(p, 0, sizeof *p);
     switch (d->bus) {
     case BUS_NVME:
-        return nvme_probe(fd, d, p);
+        return nvme_probe(fd, p);
     case BUS_ATA:
         return ata_probe(fd, p);
     case BUS_USB:
